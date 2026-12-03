@@ -741,6 +741,70 @@ static const char *krista_dev_fund_address(void)
 	return NULL;
 }
 
+static int krista_treasury_interval(void)
+{
+	char chain_buf[16];
+	copy_krista_chain(chain_buf, sizeof(chain_buf));
+	if (strcmp(chain_buf, "main") == 0)
+		return 240;
+	if (strcmp(chain_buf, "test") == 0)
+		return 20;
+	if (strcmp(chain_buf, "regtest") == 0)
+		return 10;
+	return 0;
+}
+
+static int64_t krista_period_subsidy(int period)
+{
+	if (period < 0)
+		return 0;
+	if (period == 0)
+		return 1700000000LL;
+#if defined(__SIZEOF_INT128__)
+	static const unsigned __int128 FIXED_SCALE = 1000000000000000000ULL;
+	static const unsigned __int128 DECAY_NUM   = 978500000000000000ULL;
+	unsigned __int128 factor = FIXED_SCALE;
+	unsigned __int128 base = DECAY_NUM;
+	int exp = period;
+	while (exp > 0) {
+		if (exp & 1)
+			factor = (factor * base + (FIXED_SCALE / 2)) / FIXED_SCALE;
+		exp >>= 1;
+		if (exp > 0)
+			base = (base * base + (FIXED_SCALE / 2)) / FIXED_SCALE;
+	}
+	unsigned __int128 raw = (unsigned __int128)1700000000ULL * factor;
+	return (int64_t)((raw + (FIXED_SCALE / 2)) / FIXED_SCALE);
+#else
+	double f = 1.0;
+	for (int i = 0; i < period; i++)
+		f *= 0.9785;
+	return (int64_t)(1700000000.0 * f + 0.5);
+#endif
+}
+
+static int64_t krista_epoch_treasury_payout(int height)
+{
+	int interval = krista_treasury_interval();
+	if (height <= 1 || interval <= 0 || (height % interval) != 0)
+		return 0;
+	int start_h = height - interval + 1;
+	if (start_h < 2)
+		start_h = 2;
+	int64_t sum = 0;
+	int h = start_h;
+	while (h <= height) {
+		int period = (h - 2) / 259200;
+		int period_end = 2 + (period + 1) * 259200 - 1;
+		if (period_end > height)
+			period_end = height;
+		int64_t split = (krista_period_subsidy(period) * 7) / 100;
+		sum += split * (int64_t)(period_end - h + 1);
+		h = period_end + 1;
+	}
+	return sum;
+}
+
 static void adam_interruptible_sleep(int seconds)
 {
 	for (int i = 0; i < seconds && !abort_flag; i++)
@@ -863,7 +927,7 @@ static void *register_miner_thread_func(void *arg)
 	adam_interruptible_sleep(3 + (int)(jitter % 6));
 
 	int wait_until_above_block = -1;
-	time_t last_promote_fail = 0;
+	time_t last_role_warn = 0;
 	time_t last_active_log = 0;
 	time_t last_locked_log = 0;
 
@@ -956,7 +1020,7 @@ static void *register_miner_thread_func(void *arg)
 		const char *check_req = "{\"method\": \"getadamminers\", \"params\": [], \"id\": 1}\r\n";
 		err = 0;
 		bool already_registered = false;
-		char track[32] = "pow_lock";
+		char track[32] = "zerocoin_pow";
 		int unlock_height = 0;
 		json_t *val = json_rpc_call_pool_ex(curl, pool, check_req, false, false, &err, false, 0);
 		if (val) {
@@ -1000,49 +1064,36 @@ static void *register_miner_thread_func(void *arg)
 			continue;
 		}
 
+		bool is_masternode = (strcmp(track, "masternode") == 0);
+		bool is_coin_lock = (strcmp(track, "coin_lock") == 0);
 		bool is_zero_track = (strcmp(track, "zerocoin_pow") == 0 || strcmp(track, "bootstrap") == 0);
 		bool is_test_or_reg = (strcmp(chain_buf, "regtest") == 0 || strcmp(chain_buf, "test") == 0);
-		bool test_modeld = (strcmp(chain_buf, "regtest") == 0 && current_blocks >= 200) ||
-		                   (strcmp(chain_buf, "test") == 0 && current_blocks >= 500);
+		bool test_modeld = is_test_or_reg && current_blocks >= 200;
 		int renew_window = is_zero_track ? (test_modeld ? 8 : 24) : (test_modeld ? 15 : 240);
 		int blocks_remaining = (unlock_height > 0) ? (unlock_height - current_blocks) : 999999;
 
 		bool should_register = !already_registered;
 		bool is_renewal = false;
-		bool is_promotion = false;
 
 		if (already_registered) {
-			if (unlock_height > 0 && blocks_remaining <= renew_window) {
+			if (is_masternode) {
+				time_t now = time(NULL);
+				if (now - last_role_warn >= 600) {
+					applog(LOG_WARNING, "ADAM Auto-Register: Address %s is a Masternode (LLMQ/Coordinator-only under KTIP-0016; excluded from ADAM miner committee).", opt_coinbase_addr);
+					last_role_warn = now;
+				}
+			} else if (is_coin_lock) {
+				if (unlock_height > 0 && blocks_remaining <= renew_window) {
+					time_t now = time(NULL);
+					if (now - last_role_warn >= 600) {
+						applog(LOG_WARNING, "ADAM Auto-Register: Coin-Lock seat %s expires in %d blocks (<= %d). Renew manually with 'registerminer lock'.",
+						       opt_coinbase_addr, blocks_remaining, renew_window);
+						last_role_warn = now;
+					}
+				}
+			} else if (unlock_height > 0 && blocks_remaining <= renew_window) {
 				should_register = true;
 				is_renewal = true;
-			} else if (is_zero_track && (time(NULL) - last_promote_fail >= 120)) {
-				const char *lu_req = "{\"method\": \"listunspent\", \"params\": [100], \"id\": 1}\r\n";
-				int lu_err = 0;
-				json_t *lu_val = json_rpc_call_pool_ex(curl, pool, lu_req, false, false, &lu_err, false, 0);
-				if (lu_val) {
-					json_t *lu_res = json_object_get(lu_val, "result");
-					if (lu_res && json_is_array(lu_res)) {
-						double spendable_sum = 0.0;
-						size_t n_utxo = json_array_size(lu_res);
-						for (size_t i = 0; i < n_utxo; i++) {
-							json_t *u = json_array_get(lu_res, i);
-							if (!u || !json_is_object(u)) continue;
-							json_t *sp = json_object_get(u, "spendable");
-							if (sp && json_is_boolean(sp) && !json_is_true(sp))
-								continue;
-							json_t *amt = json_object_get(u, "amount");
-							if (amt && json_is_number(amt))
-								spendable_sum += json_number_value(amt);
-						}
-						if (spendable_sum >= 10.01) {
-							should_register = true;
-							is_promotion = true;
-							applog(LOG_NOTICE, "ADAM Auto-Register: Miner %s has %.2f KRISTA matured; promoting %s -> 10 KRISTA pow_lock...",
-							       opt_coinbase_addr, spendable_sum, track);
-						}
-					}
-					json_decref(lu_val);
-				}
 			}
 		}
 
@@ -1067,7 +1118,7 @@ static void *register_miner_thread_func(void *arg)
 		if (is_renewal) {
 			applog(LOG_NOTICE, "ADAM Auto-Register: Miner %s (%s) in renewal window (%d blocks left <= %d). Triggering registerminer pow...",
 			       opt_coinbase_addr, track, blocks_remaining, renew_window);
-		} else if (!is_promotion) {
+		} else {
 			applog(LOG_NOTICE, "ADAM Auto-Register: Miner %s is not registered. Triggering registerminer pow...",
 			       opt_coinbase_addr);
 		}
@@ -1084,7 +1135,7 @@ static void *register_miner_thread_func(void *arg)
 			json_t *result = json_object_get(val, "result");
 			if (result && json_is_string(result)) {
 				applog(LOG_NOTICE, "ADAM Auto-Register: Successfully %s miner! TxID: %s",
-				       is_renewal ? "renewed" : (is_promotion ? "promoted" : "registered"),
+				       is_renewal ? "renewed" : "registered",
 				       json_string_value(result));
 				wait_until_above_block = current_blocks;
 				last_active_log = 0;
@@ -1095,8 +1146,6 @@ static void *register_miner_thread_func(void *arg)
 			}
 			json_decref(val);
 		} else if (err_msg[0] != '\0') {
-			if (is_promotion)
-				last_promote_fail = time(NULL);
 			if (strstr(err_msg, "mempool") != NULL || strstr(err_msg, "next block") != NULL ||
 			    strstr(err_msg, "already in progress") != NULL) {
 				applog(LOG_NOTICE, "ADAM Auto-Register: %s (waiting for block #%d)", err_msg, current_blocks + 1);
@@ -1117,8 +1166,6 @@ static void *register_miner_thread_func(void *arg)
 			}
 			applog(LOG_ERR, "ADAM Auto-Register deferred: %s", err_msg);
 		} else {
-			if (is_promotion)
-				last_promote_fail = time(NULL);
 			applog(LOG_ERR, "ADAM Auto-Register: JSON-RPC call failed (code %d)", err);
 		}
 		curl_easy_cleanup(curl);
@@ -1230,7 +1277,6 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 
 	int tx_count = (int)json_array_size(txa);
 	size_t tx_hex_total = 0;
-	int64_t total_fees = 0;
 	for (int i = 0; i < tx_count; i++) {
 		const json_t *tx = json_array_get(txa, i);
 		const char *tx_hex = tx ? json_string_value(json_object_get(tx, "data")) : NULL;
@@ -1244,14 +1290,13 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 			return false;
 		}
 		tx_hex_total += hlen;
-		json_t *fee_obj = json_object_get(tx, "fee");
-		if (fee_obj && json_is_integer(fee_obj))
-			total_fees += (int64_t)json_integer_value(fee_obj);
 	}
 
 	unsigned char *cbtx = NULL;
 	int cbtx_size = 0;
 	bool cb_append = false;
+	unsigned char wcomm[64] = { 0 };
+	size_t wcomm_len = 0;
 
 	json_t *cb_obj = json_object_get(val, "coinbasetxn");
 	if (cb_obj && json_is_object(cb_obj)) {
@@ -1290,12 +1335,19 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 		size_t treasury_script_size = 0;
 
 		if (height > 1 && cbvalue > 0) {
-			int64_t block_subsidy = (cbvalue > total_fees) ? (cbvalue - total_fees) : 0;
-			treasury_val = (block_subsidy * 7) / 100;
+			if (krista_treasury_interval() <= 0) {
+				applog(LOG_ERR, "Classic PoW block %u requires known chain for epoch treasury schedule", height);
+				return false;
+			}
+			treasury_val = krista_epoch_treasury_payout((int)height);
 			if (treasury_val > 0) {
+				if (treasury_val >= cbvalue) {
+					applog(LOG_ERR, "Classic PoW block %u treasury payout exceeds coinbasevalue", height);
+					return false;
+				}
 				const char *dev_addr = krista_dev_fund_address();
 				if (!dev_addr) {
-					applog(LOG_ERR, "Classic PoW block %u requires known chain for 7%% Dev Fund output", height);
+					applog(LOG_ERR, "Classic PoW block %u requires known chain for Dev Fund output", height);
 					return false;
 				}
 				treasury_script_size = krista_address_to_script(treasury_script, sizeof(treasury_script), dev_addr);
@@ -1304,6 +1356,19 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 					return false;
 				}
 				miner_val = cbvalue - treasury_val;
+			}
+		}
+
+		json_t *wc_obj = json_object_get(val, "default_witness_commitment");
+		if (wc_obj && json_is_string(wc_obj)) {
+			const char *wc_hex = json_string_value(wc_obj);
+			size_t wc_hex_len = wc_hex ? strlen(wc_hex) : 0;
+			if (wc_hex_len > 0 && (wc_hex_len % 2) == 0 && (wc_hex_len / 2) <= sizeof(wcomm)) {
+				wcomm_len = wc_hex_len / 2;
+				if (!hex2bin(wcomm, wc_hex, wcomm_len)) {
+					applog(LOG_ERR, "Classic GBT: invalid default_witness_commitment hex");
+					return false;
+				}
 			}
 		}
 
@@ -1327,7 +1392,7 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 		cbtx[41] = (unsigned char)(cbtx_size - 42);
 		le32enc((uint32_t *)(cbtx + cbtx_size), 0xffffffffU);
 		cbtx_size += 4;
-		cbtx[cbtx_size++] = (unsigned char)(1 + (treasury_script_size > 0 ? 1 : 0));
+		cbtx[cbtx_size++] = (unsigned char)(1 + (treasury_script_size > 0 ? 1 : 0) + (wcomm_len > 0 ? 1 : 0));
 
 		le32enc((uint32_t *)(cbtx + cbtx_size), (uint32_t)((uint64_t)miner_val & 0xffffffffULL));
 		le32enc((uint32_t *)(cbtx + cbtx_size + 4), (uint32_t)((uint64_t)miner_val >> 32));
@@ -1343,6 +1408,14 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 			cbtx[cbtx_size++] = (unsigned char)treasury_script_size;
 			memcpy(cbtx + cbtx_size, treasury_script, treasury_script_size);
 			cbtx_size += (int)treasury_script_size;
+		}
+
+		if (wcomm_len > 0) {
+			memset(cbtx + cbtx_size, 0, 8);
+			cbtx_size += 8;
+			cbtx[cbtx_size++] = (unsigned char)wcomm_len;
+			memcpy(cbtx + cbtx_size, wcomm, wcomm_len);
+			cbtx_size += (int)wcomm_len;
 		}
 
 		le32enc((uint32_t *)(cbtx + cbtx_size), 0);
@@ -1387,7 +1460,8 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 
 	unsigned char txc_vi[9];
 	int vi_len = adam_varint_encode(txc_vi, (uint64_t)(1 + tx_count));
-	char *txs_hex = (char *)malloc((size_t)(2 * (vi_len + cbtx_size) + tx_hex_total + 1));
+	int cbtx_wire_size = cbtx_size + ((wcomm_len > 0 && cbtx_size >= 8) ? 36 : 0);
+	char *txs_hex = (char *)malloc((size_t)(2 * (vi_len + cbtx_wire_size) + tx_hex_total + 1));
 	unsigned char (*merkle_tree)[32] = (unsigned char (*)[32])calloc((size_t)((1 + tx_count + 1) & ~1), 32);
 	if (!txs_hex || !merkle_tree) {
 		free(cbtx);
@@ -1397,8 +1471,27 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 	}
 
 	cbin2hex(txs_hex, (const char *)txc_vi, (size_t)vi_len);
-	cbin2hex(txs_hex + 2 * vi_len, (const char *)cbtx, (size_t)cbtx_size);
-	char *txs_pos = txs_hex + 2 * (vi_len + cbtx_size);
+	if (wcomm_len > 0 && cbtx_size >= 8) {
+		unsigned char *cb_wire = (unsigned char *)calloc(1, (size_t)cbtx_wire_size);
+		if (!cb_wire) {
+			free(cbtx);
+			free(txs_hex);
+			free(merkle_tree);
+			return false;
+		}
+		memcpy(cb_wire, cbtx, 4);
+		cb_wire[4] = 0x00;
+		cb_wire[5] = 0x01;
+		memcpy(cb_wire + 6, cbtx + 4, (size_t)(cbtx_size - 8));
+		cb_wire[6 + cbtx_size - 8] = 0x01;
+		cb_wire[7 + cbtx_size - 8] = 0x20;
+		memcpy(cb_wire + cbtx_wire_size - 4, cbtx + cbtx_size - 4, 4);
+		cbin2hex(txs_hex + 2 * vi_len, (const char *)cb_wire, (size_t)cbtx_wire_size);
+		free(cb_wire);
+	} else {
+		cbin2hex(txs_hex + 2 * vi_len, (const char *)cbtx, (size_t)cbtx_size);
+	}
+	char *txs_pos = txs_hex + 2 * (vi_len + cbtx_wire_size);
 
 	sha256d(merkle_tree[0], cbtx, cbtx_size);
 	free(cbtx);
@@ -1407,18 +1500,24 @@ static bool adam_classic_gbt_decode(const json_t *val, struct work *work)
 	for (int i = 0; i < tx_count; i++) {
 		const json_t *tx = json_array_get(txa, i);
 		const char *tx_hex = json_string_value(json_object_get(tx, "data"));
+		const json_t *txid_obj = json_object_get(tx, "txid");
+		const char *txid_hex = (txid_obj && json_is_string(txid_obj)) ? json_string_value(txid_obj) : NULL;
 		size_t hlen = strlen(tx_hex);
-		size_t tx_bytes = hlen / 2;
-		unsigned char *tx_bin = (unsigned char *)malloc(tx_bytes > 0 ? tx_bytes : 1);
-		if (!tx_bin || (tx_bytes > 0 && !hex2bin(tx_bin, tx_hex, tx_bytes))) {
+		if (txid_hex && strlen(txid_hex) == 64 && hex2bin(merkle_tree[1 + i], txid_hex, 32)) {
+			adam_memrev(merkle_tree[1 + i], 32);
+		} else {
+			size_t tx_bytes = hlen / 2;
+			unsigned char *tx_bin = (unsigned char *)malloc(tx_bytes > 0 ? tx_bytes : 1);
+			if (!tx_bin || (tx_bytes > 0 && !hex2bin(tx_bin, tx_hex, tx_bytes))) {
+				free(tx_bin);
+				free(txs_hex);
+				free(merkle_tree);
+				applog(LOG_ERR, "Classic GBT: invalid tx data");
+				return false;
+			}
+			sha256d(merkle_tree[1 + i], tx_bin, (int)tx_bytes);
 			free(tx_bin);
-			free(txs_hex);
-			free(merkle_tree);
-			applog(LOG_ERR, "Classic GBT: invalid tx data");
-			return false;
 		}
-		sha256d(merkle_tree[1 + i], tx_bin, (int)tx_bytes);
-		free(tx_bin);
 		memcpy(txs_pos, tx_hex, hlen);
 		txs_pos += hlen;
 	}
