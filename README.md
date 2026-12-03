@@ -1,3 +1,20 @@
+# ccminer for KristaTech (`KRISTA` v2.3.1.0, Protocol `71009`)
+
+CUDA GPU miner for **KristaTech (`KRISTA`)** supporting cooperative `-a adam` multi-algorithm solving and KTIP-0016 (`v2.3.1.0`):
+
+- **ADAM Auto-Register:** Automatically registers and renews `0 KRISTA` Free Entry seats (`registerminer pow`) against local/pool `kristatechd` RPCs (port `27979` Mainnet, `27919` Testnet) with `UPGRADE_MODELD` at Block `200` on all chains.
+- **Classic PoW & SegWit:** Aligns epoch Dev Treasury payouts (`240`/`20`/`10` blocks) and `default_witness_commitment` BIP 144 coinbase serialization.
+
+### Quick Start (Linux CUDA / Windows)
+
+```bash
+./autogen.sh && ./configure --with-cuda=/usr/local/cuda
+make -j$(nproc)
+./ccminer -a adam -o http://127.0.0.1:27979 -u <rpcuser> -p <rpcpassword> --coinbase-addr=<KT_ADDRESS>
+```
+
+---
+
 # ccminer
 
 Based on Christian Buchner's &amp; Christian H.'s CUDA project, no more active on github since 2014.

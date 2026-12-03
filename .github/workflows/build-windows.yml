@@ -6,7 +6,7 @@ on:
       package_version:
         description: 'Release version tag label for archive naming'
         required: false
-        default: 'v2.3.1-krista-1.5.9.0'
+        default: 'v2.3.1-krista-2.3.1.0'
         type: string
 
 jobs:
@@ -88,7 +88,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ inputs.package_version }}"
-          if (-not $ver) { $ver = "v2.3.1-krista-1.5.9.0" }
+          if (-not $ver) { $ver = "v2.3.1-krista-2.3.1.0" }
           $pkgName = "ccminer-$ver-win64-cuda12.8"
           $stageDir = Join-Path (Resolve-Path ".").Path "dist\$pkgName"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null

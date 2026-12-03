@@ -95,7 +95,11 @@ endif
 ccminer_LDADD += -lcuda
 
 nvcc_ARCH :=
-nvcc_ARCH += -gencode=arch=compute_86,code=\"sm_86,compute_86\"
+nvcc_ARCH += -gencode=arch=compute_75,code=sm_75
+nvcc_ARCH += -gencode=arch=compute_80,code=sm_80
+nvcc_ARCH += -gencode=arch=compute_86,code=sm_86
+nvcc_ARCH += -gencode=arch=compute_89,code=sm_89
+nvcc_ARCH += -gencode=arch=compute_90,code=\"sm_90,compute_90\"
 #nvcc_ARCH += -gencode=arch=compute_50,code=\"sm_50,compute_50\"
 #nvcc_ARCH += -gencode=arch=compute_35,code=\"sm_35,compute_35\"
 #nvcc_ARCH += -gencode=arch=compute_30,code=\"sm_30,compute_30\"
